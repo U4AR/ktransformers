@@ -37,6 +37,7 @@ AVX2MXFP4_MOE = getattr(_moe_mod, "AVX2MXFP4_MOE", None)
 AVX2MXFP8_MOE = getattr(_moe_mod, "AVX2MXFP8_MOE", None)
 AVXVNNI256GPTQInt4_MOE = getattr(_moe_mod, "AVXVNNI256GPTQInt4_MOE", None)
 AVXVNNI256RawInt4_MOE = getattr(_moe_mod, "AVXVNNI256RawInt4_MOE", None)
+AVX512RawInt4Packed_MOE = getattr(_moe_mod, "AVX512RawInt4Packed_MOE", None)
 
 _HAS_AMXINT4_SUPPORT = AMXInt4_MOE is not None
 _HAS_AMXINT8_SUPPORT = AMXInt8_MOE is not None
@@ -54,6 +55,7 @@ _HAS_AVX2_MXFP4_SUPPORT = AVX2MXFP4_MOE is not None
 _HAS_AVX2_MXFP8_SUPPORT = AVX2MXFP8_MOE is not None
 _HAS_AVXVNNI256_GPTQ_INT4_SUPPORT = AVXVNNI256GPTQInt4_MOE is not None
 _HAS_AVXVNNI256_RAW_INT4_SUPPORT = AVXVNNI256RawInt4_MOE is not None
+_HAS_AVX512_RAW_INT4_PACKED_SUPPORT = AVX512RawInt4Packed_MOE is not None
 _AVXVNNI256_GPTQ_INT4_MAX_GROUP_SIZE = 256
 _AVXVNNI256_RAW_INT4_MAX_GROUP_SIZE = 256
 
@@ -71,6 +73,7 @@ def _host_has_cpu_flag(*flag_names: str) -> bool:
 
 
 _HOST_HAS_AVX_VNNI = _host_has_cpu_flag("avx_vnni", "avxvnni")
+_HOST_HAS_AVX512_VNNI = _host_has_cpu_flag("avx512_vnni", "avx512vnni")
 
 
 def _supports_avxvnni256_gptq_int4_group_size(group_size: Optional[int]) -> bool:
@@ -135,6 +138,28 @@ def _select_rawint4_backend(group_size: Optional[int] = None):
                 f"positive multiples of 32 up to {_AVXVNNI256_RAW_INT4_MAX_GROUP_SIZE}."
             )
         return AVXVNNI256RawInt4_MOE
+
+    # PACKED int4: weights stay 4-bit in DRAM (half the memory traffic in the
+    # bandwidth-bound decode window) and nibbles are unpacked in-register before
+    # VPDPBUSD. Uses AVX-512 VNNI (EVEX) because the deployment CPU (Zen4) exposes
+    # avx512_vnni but NOT avx_vnni (the VEX form). "avxvnni_packed" is accepted as
+    # an alias for the historical launch string in the handoff.
+    if forced in {"avx512_packed", "avxvnni_packed", "avxvnni256_packed", "packed"}:
+        if not _HAS_AVX512_RAW_INT4_PACKED_SUPPORT:
+            raise RuntimeError(
+                f"KT_RAWINT4_BACKEND={forced} requested, but AVX512RawInt4Packed_MOE is not compiled in."
+            )
+        if not _HOST_HAS_AVX512_VNNI:
+            raise RuntimeError(
+                f"KT_RAWINT4_BACKEND={forced} requested, but the current CPU does not support avx512_vnni."
+            )
+        if not avxvnni_group_supported:
+            raise RuntimeError(
+                f"KT_RAWINT4_BACKEND={forced} requested, but "
+                f"group_size={group_size} is unsupported. AVX-512 PACKED RAWINT4 only supports "
+                f"positive multiples of 32 up to {_AVXVNNI256_RAW_INT4_MAX_GROUP_SIZE}."
+            )
+        return AVX512RawInt4Packed_MOE
 
     if forced == "avx2":
         if not _HAS_AVX2_RAWINT4_SUPPORT:

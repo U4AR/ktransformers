@@ -64,6 +64,7 @@ static const bool _is_plain_ = false;
 #include "operators/avx2/mxfp8-moe.hpp"
 #include "operators/avx2/rawint4-moe.hpp"
 #include "operators/avx2/rawint4_avxvnni-moe.hpp"
+#include "operators/avx2/rawint4_packed_avx512vnni-moe.hpp"
 #endif
 
 #include <pybind11/stl.h>  // std::vector/std::pair/std::string conversions
@@ -832,6 +833,8 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
                                                                                       "AVXVNNI256GPTQInt4_MOE");
   bind_moe_module<AVXVNNI256_RAW_INT4_MOE_TP<avxvnni_rawint4::GemmKernelAVXVNNI256RawInt4>>(moe_module,
                                                                                             "AVXVNNI256RawInt4_MOE");
+  bind_moe_module<AVX512_RAW_INT4_PACKED_MOE_TP<avx512_rawint4_packed::GemmKernelAVX512RawInt4Packed>>(
+      moe_module, "AVX512RawInt4Packed_MOE");
 #endif
 
 #if defined(USE_MOE_KERNEL)

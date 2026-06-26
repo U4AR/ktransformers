@@ -680,29 +680,46 @@ class CompressedSafeTensorLoader(SafeTensorLoader):
     """Loader for compressed SafeTensor layouts (RAWINT4 weights)."""
 
     def load_experts(self, base_key: str, device: str = "cpu"):
-        """Load raw expert weights stored in compressed safetensor format."""
+        """Load raw expert weights stored in compressed safetensor format.
+
+        Supports two on-disk naming conventions with byte-identical RAWINT4 payload
+        (lo-nibble-first signed int4, 2-packed along K, bf16 group scale, symmetric):
+          - kt native compressed-tensors: .weight_packed / .weight_scale
+          - W4AFP8 (GLM-5.2):             .weight        / .weight_scale_inv
+        The W4AFP8 fp8 activation input_scale tensors are unused by RAWINT4.
+        """
+
+        # Probe expert count + naming convention (try both weight suffixes).
+        def probe(prefix):
+            for wsuf in ("weight_packed", "weight"):
+                n = 0
+                while self.has_tensor(f"{prefix}.{n}.up_proj.{wsuf}"):
+                    n += 1
+                if n > 0:
+                    return n, wsuf
+            return 0, None
 
         experts_prefix = f"{base_key}.mlp.experts"
-
-        expert_idx = 0
-        while self.has_tensor(f"{experts_prefix}.{expert_idx}.up_proj.weight_packed"):
-            expert_idx += 1
-
+        expert_idx, weight_suffix = probe(experts_prefix)
         if expert_idx == 0:
             experts_prefix = f"language_model.{base_key}.mlp.experts"
-            expert_idx = 0
-            while self.has_tensor(f"{experts_prefix}.{expert_idx}.up_proj.weight_packed"):
-                expert_idx += 1
+            expert_idx, weight_suffix = probe(experts_prefix)
             if expert_idx == 0:
                 raise ValueError(f"No experts found for key {experts_prefix}")
+
+        # Scale suffix pairs with the weight suffix (native vs W4AFP8).
+        scale_suffix = "weight_scale" if weight_suffix == "weight_packed" else "weight_scale_inv"
+        if not self.has_tensor(f"{experts_prefix}.0.up_proj.{scale_suffix}"):
+            # Fall back to the other scale name if the expected one is absent.
+            scale_suffix = "weight_scale_inv" if scale_suffix == "weight_scale" else "weight_scale"
 
         def load_projection(proj_name: str):
             weight_entries = []
             scale_entries = []
 
             for exp_id in range(expert_idx):
-                weight_key = f"{experts_prefix}.{exp_id}.{proj_name}_proj.weight_packed"
-                scale_key = f"{experts_prefix}.{exp_id}.{proj_name}_proj.weight_scale"
+                weight_key = f"{experts_prefix}.{exp_id}.{proj_name}_proj.{weight_suffix}"
+                scale_key = f"{experts_prefix}.{exp_id}.{proj_name}_proj.{scale_suffix}"
 
                 if not self.has_tensor(weight_key):
                     raise KeyError(f"Missing tensor: {weight_key}")

@@ -12,6 +12,8 @@
 #ifndef CPUINFER_OPERATOR_AVX2_FP8_MOE_H
 #define CPUINFER_OPERATOR_AVX2_FP8_MOE_H
 
+#include <cstdio>
+
 #include "avx2_bf16_gemm.hpp"
 #include "avx2_bf16_utils.hpp"
 #include "fp8_dequant.hpp"
@@ -295,6 +297,15 @@ class AVX2_FP8_MOE_TP : public AVX2_MOE_BASE<T, AVX2_FP8_MOE_TP<T>> {
       throw std::runtime_error("FP8 MOE requires scale pointers.");
     }
 
+    if (tp_part_idx == 0) {  // KT-PATCH(C)-DBG: confirm mask reaches loader
+      int _gpu_trues = 0;
+      for (int _e = 0; _e < config_.expert_num; _e++)
+        if (config_.gpu_experts_mask && config_.gpu_experts_mask[_e]) _gpu_trues++;
+      fprintf(stderr, "[KT-PATCH-DBG] layer=%d expert_num=%d mask_ptr=%p gpu_trues=%d phys2log=%p\n",
+              config_.layer_idx, config_.expert_num, (void*)config_.gpu_experts_mask, _gpu_trues,
+              (void*)config_.physical_to_logical_map);
+    }
+
     // Load gate + up weights
     int nth = T::recommended_nth(config_.intermediate_size);
     pool->do_work_stealing_job(
@@ -302,6 +313,7 @@ class AVX2_FP8_MOE_TP : public AVX2_MOE_BASE<T, AVX2_FP8_MOE_TP<T>> {
         [this, nth, physical_to_logical_map, group_size](int task_id) {
           uint64_t expert_idx = task_id / nth;
           uint64_t logical_expert_id = expert_map(physical_to_logical_map, expert_idx);
+          if (config_.should_skip_expert(logical_expert_id)) return;  // KT-PATCH(C): GPU experts live on GPU only; never pack -> BufferB pages stay non-resident
           int ith = task_id % nth;
 
           size_t weight_offset = logical_expert_id * config_.intermediate_size * config_.hidden_size;
@@ -328,6 +340,7 @@ class AVX2_FP8_MOE_TP : public AVX2_MOE_BASE<T, AVX2_FP8_MOE_TP<T>> {
         [this, nth, physical_to_logical_map, group_size](int task_id) {
           uint64_t expert_idx = task_id / nth;
           uint64_t logical_expert_id = expert_map(physical_to_logical_map, expert_idx);
+          if (config_.should_skip_expert(logical_expert_id)) return;  // KT-PATCH(C): GPU experts live on GPU only; never pack -> BufferB pages stay non-resident
           int ith = task_id % nth;
 
           size_t weight_offset = logical_expert_id * config_.intermediate_size * config_.hidden_size;
@@ -505,6 +518,7 @@ class TP_MOE<AVX2_FP8_MOE_TP<K>> : public TP_MOE<AVX2_MOE_BASE<K, AVX2_FP8_MOE_T
           tpc.expert_num, nullptr,
           [&, &tpc](int expert_id_) {
             const size_t expert_id = expert_map(physical_to_logical_map, expert_id_);
+            if (config.should_skip_expert(expert_id)) return;  // KT-PATCH(C): skip GPU experts in temp staging too (lower load-time RAM peak)
 
             uint8_t* gate_dst = (uint8_t*)tpc.gate_proj + expert_id * tp_weight_elems;
             uint8_t* up_dst = (uint8_t*)tpc.up_proj + expert_id * tp_weight_elems;

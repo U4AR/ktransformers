@@ -13,6 +13,8 @@
 
 // #define DEBUG_FP8_MOE
 
+#include <cstdio>
+
 #include "la/amx_raw_buffers.hpp"
 #include "la/amx_raw_kernels.hpp"
 #include "moe_base.hpp"
@@ -184,6 +186,14 @@ class AMX_FP8_MOE_TP : public AMX_MOE_BASE<T, AMX_FP8_MOE_TP<T>> {
       throw std::runtime_error("FP8 AVX MOE only support native weight.");
     }
 
+    if (tp_part_idx == 0) {  // KT-PATCH(C)-DBG: confirm mask reaches loader
+      int _gpu_trues = 0;
+      for (int _e = 0; _e < config_.expert_num; _e++)
+        if (config_.gpu_experts_mask && config_.gpu_experts_mask[_e]) _gpu_trues++;
+      fprintf(stderr, "[KT-PATCH-DBG] layer=%d expert_num=%d mask_ptr=%p gpu_trues=%d\n",
+              config_.layer_idx, config_.expert_num, (void*)config_.gpu_experts_mask, _gpu_trues);
+    }
+
     // load weight
     int nth = T::recommended_nth(config_.intermediate_size);
     pool->do_work_stealing_job(
@@ -191,6 +201,7 @@ class AMX_FP8_MOE_TP : public AMX_MOE_BASE<T, AMX_FP8_MOE_TP<T>> {
         [this, nth, physical_to_logical_map, group_size](int task_id) {
           uint64_t expert_idx = task_id / nth;
           uint64_t logical_expert_id = expert_map(physical_to_logical_map, expert_idx);
+          if (config_.should_skip_expert(logical_expert_id)) return;  // KT-PATCH(C): GPU experts on GPU only; never pack -> BufferB stays non-resident
           int ith = task_id % nth;
           // gate part
           gate_bb_[expert_idx]->from_mat(
@@ -213,6 +224,7 @@ class AMX_FP8_MOE_TP : public AMX_MOE_BASE<T, AMX_FP8_MOE_TP<T>> {
         [this, nth, physical_to_logical_map, group_size](int task_id) {
           uint64_t expert_idx = task_id / nth;
           uint64_t logical_expert_id = expert_map(physical_to_logical_map, expert_idx);
+          if (config_.should_skip_expert(logical_expert_id)) return;  // KT-PATCH(C): GPU experts on GPU only; never pack -> BufferB stays non-resident
           int ith = task_id % nth;
           // down part
           down_bb_[expert_idx]->from_mat(
@@ -681,6 +693,7 @@ class TP_MOE<AMX_FP8_MOE_TP<K>> : public TP_MOE<AMX_MOE_BASE<K, AMX_FP8_MOE_TP<K
           tpc.expert_num, nullptr,
           [&, &tpc](int expert_id_) {
             const size_t expert_id = expert_map(physical_to_logical_map, expert_id_);
+            if (config.should_skip_expert(expert_id)) return;  // KT-PATCH(C): skip GPU experts in temp staging too
 
             uint8_t* gate_dst = (uint8_t*)tpc.gate_proj + expert_id * tp_weight_elems;
             uint8_t* up_dst = (uint8_t*)tpc.up_proj + expert_id * tp_weight_elems;

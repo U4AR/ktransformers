@@ -45,7 +45,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -646,7 +648,103 @@ class AVX512_RAW_INT4_PACKED_MOE_TP : public AVX2_MOE_BASE<T, AVX512_RAW_INT4_PA
                            data_per_gpu_tp_scale);
             }
           },
-          nullptr);
+	          nullptr);
+	    }
+	  }
+
+  void write_weights_to_buffer_single_thread(int gpu_tp_count, int cpu_tp_count, int expert_id,
+                                             const GeneralMOEConfig& full_config,
+                                             const std::vector<uintptr_t>& w13_weight_ptrs,
+                                             const std::vector<uintptr_t>& w13_scale_ptrs,
+                                             const std::vector<uintptr_t>& w2_weight_ptrs,
+                                             const std::vector<uintptr_t>& w2_scale_ptrs) const {
+    if (expert_id < 0 || expert_id >= config_.expert_num || gate_bb_[expert_id] == nullptr ||
+        up_bb_[expert_id] == nullptr || down_bb_[expert_id] == nullptr) {
+      throw std::runtime_error("PACKED RAWINT4 write_weights_to_buffer requested an expert without loaded weights");
+    }
+    const int group_size = config_.quant_config.group_size;
+    const size_t cpu_tp_weight_elem_count = (size_t)config_.intermediate_size * config_.hidden_size;
+    const size_t cpu_tp_weight_bytes = cpu_tp_weight_elem_count / 2;
+    const size_t cpu_tp_scale_elem_count = cpu_tp_weight_elem_count / group_size;
+    const size_t gpu_tp_weight_elem_count = (size_t)full_config.intermediate_size * full_config.hidden_size / gpu_tp_count;
+    const size_t gpu_tp_weight_bytes = gpu_tp_weight_elem_count / 2;
+    const size_t gpu_tp_scale_elem_count = gpu_tp_weight_elem_count / group_size;
+    bool debug = std::getenv("KT_TOPK_DEBUG") != nullptr;
+
+    if (cpu_tp_count >= gpu_tp_count) {
+      int target_gpu_tp = tp_part_idx / (cpu_tp_count / gpu_tp_count);
+      int local_idx = tp_part_idx % (cpu_tp_count / gpu_tp_count);
+      uint8_t* w13_weight_dst = (uint8_t*)w13_weight_ptrs[target_gpu_tp];
+      ggml_bf16_t* w13_scale_dst = (ggml_bf16_t*)w13_scale_ptrs[target_gpu_tp];
+      uint8_t* w2_weight_dst = (uint8_t*)w2_weight_ptrs[target_gpu_tp];
+      ggml_bf16_t* w2_scale_dst = (ggml_bf16_t*)w2_scale_ptrs[target_gpu_tp];
+      size_t offset_in_gpu_weight = local_idx * cpu_tp_weight_bytes;
+      size_t offset_in_gpu_scale = local_idx * cpu_tp_scale_elem_count;
+      size_t weight_per_col = config_.intermediate_size >> 1;
+      size_t scale_per_col = config_.intermediate_size / group_size;
+      size_t gpu_weight_stride = (full_config.intermediate_size / gpu_tp_count) >> 1;
+      size_t gpu_scale_stride = (full_config.intermediate_size / gpu_tp_count) / group_size;
+      size_t gpu_weight_slice_offset = local_idx * weight_per_col;
+      size_t gpu_scale_slice_offset = local_idx * scale_per_col;
+
+      if (debug) {
+        std::fprintf(stderr,
+                     "[kt-topk] tp-copy tp=%d expert=%d target_gpu_tp=%d local_idx=%d w13=%p s13=%p w2=%p s2=%p\n",
+                     tp_part_idx, expert_id, target_gpu_tp, local_idx, w13_weight_dst, w13_scale_dst, w2_weight_dst,
+                     w2_scale_dst);
+        std::fflush(stderr);
+      }
+      std::memcpy(w13_weight_dst + offset_in_gpu_weight, gate_bb_[expert_id]->qweight_packed, cpu_tp_weight_bytes);
+      std::memcpy(w13_weight_dst + offset_in_gpu_weight + gpu_tp_weight_bytes, up_bb_[expert_id]->qweight_packed,
+                  cpu_tp_weight_bytes);
+      fp32_to_bf16(w13_scale_dst + offset_in_gpu_scale, gate_bb_[expert_id]->scales, cpu_tp_scale_elem_count);
+      fp32_to_bf16(w13_scale_dst + offset_in_gpu_scale + gpu_tp_scale_elem_count, up_bb_[expert_id]->scales,
+                   cpu_tp_scale_elem_count);
+      for (size_t col = 0; col < (size_t)config_.hidden_size; col++) {
+        std::memcpy(w2_weight_dst + col * gpu_weight_stride + gpu_weight_slice_offset,
+                    down_bb_[expert_id]->qweight_packed + col * weight_per_col, weight_per_col);
+        fp32_to_bf16(w2_scale_dst + col * gpu_scale_stride + gpu_scale_slice_offset,
+                     down_bb_[expert_id]->scales + col * scale_per_col, scale_per_col);
+      }
+    } else {
+      int gpu_tps_per_cpu_tp = gpu_tp_count / cpu_tp_count;
+      int start_gpu_tp = tp_part_idx * gpu_tps_per_cpu_tp;
+      size_t data_per_gpu_tp_weight = cpu_tp_weight_bytes / gpu_tps_per_cpu_tp;
+      size_t data_per_gpu_tp_scale = cpu_tp_scale_elem_count / gpu_tps_per_cpu_tp;
+
+      for (int local_gpu_idx = 0; local_gpu_idx < gpu_tps_per_cpu_tp; ++local_gpu_idx) {
+        int gpu_tp_idx = start_gpu_tp + local_gpu_idx;
+        uint8_t* w13_weight_dst = (uint8_t*)w13_weight_ptrs[gpu_tp_idx];
+        ggml_bf16_t* w13_scale_dst = (ggml_bf16_t*)w13_scale_ptrs[gpu_tp_idx];
+        uint8_t* w2_weight_dst = (uint8_t*)w2_weight_ptrs[gpu_tp_idx];
+        ggml_bf16_t* w2_scale_dst = (ggml_bf16_t*)w2_scale_ptrs[gpu_tp_idx];
+        size_t cpu_offset_weight = (size_t)local_gpu_idx * data_per_gpu_tp_weight;
+        size_t cpu_offset_scale = (size_t)local_gpu_idx * data_per_gpu_tp_scale;
+        size_t weight_per_gpu_col = (config_.intermediate_size / gpu_tps_per_cpu_tp) >> 1;
+        size_t scale_per_gpu_col = (config_.intermediate_size / gpu_tps_per_cpu_tp) / group_size;
+
+        if (debug) {
+          std::fprintf(stderr, "[kt-topk] tp-copy tp=%d expert=%d gpu_tp=%d w13=%p s13=%p w2=%p s2=%p\n",
+                       tp_part_idx, expert_id, gpu_tp_idx, w13_weight_dst, w13_scale_dst, w2_weight_dst, w2_scale_dst);
+          std::fflush(stderr);
+        }
+        std::memcpy(w13_weight_dst, gate_bb_[expert_id]->qweight_packed + cpu_offset_weight, data_per_gpu_tp_weight);
+        std::memcpy(w13_weight_dst + gpu_tp_weight_bytes, up_bb_[expert_id]->qweight_packed + cpu_offset_weight,
+                    data_per_gpu_tp_weight);
+        fp32_to_bf16(w13_scale_dst, gate_bb_[expert_id]->scales + cpu_offset_scale, data_per_gpu_tp_scale);
+        fp32_to_bf16(w13_scale_dst + gpu_tp_scale_elem_count, up_bb_[expert_id]->scales + cpu_offset_scale,
+                     data_per_gpu_tp_scale);
+        for (size_t col = 0; col < (size_t)config_.hidden_size; col++) {
+          size_t col_offset_weight =
+              (col * config_.intermediate_size / 2) + (local_gpu_idx * data_per_gpu_tp_weight / config_.hidden_size);
+          size_t col_offset_scale = (col * (config_.intermediate_size / group_size)) +
+                                    (local_gpu_idx * data_per_gpu_tp_scale / config_.hidden_size);
+          std::memcpy(w2_weight_dst + col * weight_per_gpu_col, down_bb_[expert_id]->qweight_packed + col_offset_weight,
+                      weight_per_gpu_col);
+          fp32_to_bf16(w2_scale_dst + col * scale_per_gpu_col, down_bb_[expert_id]->scales + col_offset_scale,
+                       scale_per_gpu_col);
+        }
+      }
     }
   }
 };
@@ -781,6 +879,56 @@ class TP_MOE<AVX512_RAW_INT4_PACKED_MOE_TP<K>>
       this->tps[i]->write_weights_to_buffer(gpu_tp_count, this->tp_count, expert_id, this->config, w13_weight_ptrs,
                                             w13_scale_ptrs, w2_weight_ptrs, w2_scale_ptrs);
     });
+  }
+
+  void write_weight_scale_to_buffer_serial(int gpu_tp_count, int expert_id,
+                                           const std::vector<uintptr_t>& w13_weight_ptrs,
+                                           const std::vector<uintptr_t>& w13_scale_ptrs,
+                                           const std::vector<uintptr_t>& w2_weight_ptrs,
+                                           const std::vector<uintptr_t>& w2_scale_ptrs) {
+    if (this->weights_loaded == false) throw std::runtime_error("Not Loaded");
+    if ((int)w13_weight_ptrs.size() != gpu_tp_count || (int)w13_scale_ptrs.size() != gpu_tp_count ||
+        (int)w2_weight_ptrs.size() != gpu_tp_count || (int)w2_scale_ptrs.size() != gpu_tp_count) {
+      throw std::runtime_error("Pointer arrays size must match gpu_tp_count");
+    }
+    bool debug = std::getenv("KT_TOPK_DEBUG") != nullptr;
+    for (int i = 0; i < this->tp_count; ++i) {
+      if (debug) {
+        std::fprintf(stderr, "[kt-topk] serial tp=%d expert=%d\n", i, expert_id);
+        std::fflush(stderr);
+      }
+      this->tps[i]->write_weights_to_buffer_single_thread(gpu_tp_count, this->tp_count, expert_id, this->config,
+                                                          w13_weight_ptrs, w13_scale_ptrs, w2_weight_ptrs,
+                                                          w2_scale_ptrs);
+    }
+  }
+
+  void write_weight_scale_to_buffer_local(int gpu_tp_count, int local_gpu_tp, int expert_id,
+                                          const std::vector<uintptr_t>& w13_weight_ptrs,
+                                          const std::vector<uintptr_t>& w13_scale_ptrs,
+                                          const std::vector<uintptr_t>& w2_weight_ptrs,
+                                          const std::vector<uintptr_t>& w2_scale_ptrs) {
+    if (this->weights_loaded == false) throw std::runtime_error("Not Loaded");
+    if ((int)w13_weight_ptrs.size() != gpu_tp_count || (int)w13_scale_ptrs.size() != gpu_tp_count ||
+        (int)w2_weight_ptrs.size() != gpu_tp_count || (int)w2_scale_ptrs.size() != gpu_tp_count) {
+      throw std::runtime_error("Pointer arrays size must match gpu_tp_count");
+    }
+    if (this->tp_count < gpu_tp_count) {
+      throw std::runtime_error("Local top-k streaming currently requires cpu_tp_count >= gpu_tp_count");
+    }
+    bool debug = std::getenv("KT_TOPK_DEBUG") != nullptr;
+    int cpu_per_gpu_tp = this->tp_count / gpu_tp_count;
+    for (int i = 0; i < this->tp_count; ++i) {
+      int target_gpu_tp = i / cpu_per_gpu_tp;
+      if (target_gpu_tp != local_gpu_tp) continue;
+      if (debug) {
+        std::fprintf(stderr, "[kt-topk] local tp=%d gpu_tp=%d expert=%d\n", i, local_gpu_tp, expert_id);
+        std::fflush(stderr);
+      }
+      this->tps[i]->write_weights_to_buffer_single_thread(gpu_tp_count, this->tp_count, expert_id, this->config,
+                                                          w13_weight_ptrs, w13_scale_ptrs, w2_weight_ptrs,
+                                                          w2_scale_ptrs);
+    }
   }
 };
 

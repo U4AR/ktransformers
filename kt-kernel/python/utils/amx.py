@@ -988,3 +988,80 @@ class NativeMoEWrapper(BaseMoEWrapper):
         """
         # The CPUInfer.sync() call blocks until pending tasks complete.
         self.cpu_infer.sync()
+
+    def submit_topk_write_weight_scale_to_buffer_with_cuda_stream(
+        self,
+        cuda_stream,
+        gpu_tp_count: int,
+        local_gpu_tp: int,
+        slot_count: int,
+        num_experts: int,
+        base_slot: int,
+        selected_ids_ptr: int,
+        gpu_mask_ptr: int,
+        static_l2g_ptr: int,
+        dyn_mask_ptr: int,
+        dyn_l2g_ptr: int,
+        ready_counter_ptr: int,
+        scale_shapes,
+        slot_nbytes,
+        w13_weight_ptrs,
+        w13_scale_ptrs,
+        w2_weight_ptrs,
+        w2_scale_ptrs,
+    ):
+        """
+        CUDA-graph-compatible dynamic expert streamer.
+
+        The selected expert IDs and dynamic remap buffers are fixed-address pinned
+        CPU tensors. During graph replay, a cudaLaunchHostFunc callback reads the
+        selected IDs, writes CPU-resident expert weights/scales into fixed staging
+        buffers, and fills the dynamic mask/remap table for the following H2D copies.
+        """
+        if self.moe is None:
+            raise RuntimeError("MoE instance not initialized; cannot submit topk write task.")
+
+        if not hasattr(self.moe, "write_topk_weight_scale_to_buffer_task"):
+            raise NotImplementedError(
+                "write_topk_weight_scale_to_buffer_task is not available for this backend implementation."
+            )
+
+        stream = (
+            cuda_stream.cuda_stream
+            if isinstance(cuda_stream, torch.cuda.Stream)
+            else int(cuda_stream)
+        )
+        task = self.moe.write_topk_weight_scale_to_buffer_task(
+            gpu_tp_count,
+            local_gpu_tp,
+            slot_count,
+            num_experts,
+            base_slot,
+            selected_ids_ptr,
+            gpu_mask_ptr,
+            static_l2g_ptr,
+            dyn_mask_ptr,
+            dyn_l2g_ptr,
+            int(slot_nbytes["w13_weight"]),
+            int(slot_nbytes["w13_weight_scale_inv"]),
+            int(slot_nbytes["w2_weight"]),
+            int(slot_nbytes["w2_weight_scale_inv"]),
+            int(ready_counter_ptr),
+            int(scale_shapes["w13_weight_scale_inv"][0]),
+            int(scale_shapes["w13_weight_scale_inv"][1]),
+            int(scale_shapes["w2_weight_scale_inv"][0]),
+            int(scale_shapes["w2_weight_scale_inv"][1]),
+            w13_weight_ptrs,
+            w13_scale_ptrs,
+            w2_weight_ptrs,
+            w2_scale_ptrs,
+        )
+        self.cpu_infer.submit_with_cuda_stream(stream, task)
+
+    def sync_topk_write_weight_scale_to_buffer_with_cuda_stream(self, cuda_stream):
+        stream = (
+            cuda_stream.cuda_stream
+            if isinstance(cuda_stream, torch.cuda.Stream)
+            else int(cuda_stream)
+        )
+        self.cpu_infer.sync_with_cuda_stream(stream)

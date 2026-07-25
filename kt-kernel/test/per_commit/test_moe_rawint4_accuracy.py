@@ -4,6 +4,7 @@
 
 import importlib.util
 import os
+import random
 import sys
 import types
 from pathlib import Path
@@ -17,7 +18,11 @@ register_cpu_ci(est_time=120, suite="default")
 
 import pytest
 import torch
-import kt_kernel_ext
+
+try:
+    import kt_kernel_ext
+except ModuleNotFoundError:
+    from kt_kernel import kt_kernel_ext
 
 KT_KERNEL_ROOT = Path(__file__).resolve().parents[2]
 
@@ -86,11 +91,9 @@ def rawint4_quantize(weight_bf16):
             scales[ni, g] = scale
 
             for kk in range(k_start, k_end, 2):
-                q0 = int(round(weight_fp32[ni, kk].item() / scale)) + 8
-                q1 = int(round(weight_fp32[ni, kk + 1].item() / scale)) + 8
-                q0 = max(0, min(15, q0))
-                q1 = max(0, min(15, q1))
-                qweight[ni, kk // 2] = (q1 << 4) | q0
+                q0 = max(-8, min(7, int(round(weight_fp32[ni, kk].item() / scale))))
+                q1 = max(-8, min(7, int(round(weight_fp32[ni, kk + 1].item() / scale))))
+                qweight[ni, kk // 2] = ((q1 & 0x0F) << 4) | (q0 & 0x0F)
 
     return qweight, scales
 
@@ -105,8 +108,10 @@ def rawint4_dequantize(qweight, scales, out_features, in_features):
             k_end = k_start + group_size
             for kk in range(k_start, k_end, 2):
                 packed = int(qweight[ni, kk // 2].item())
-                result[ni, kk] = ((packed & 0x0F) - 8) * scale
-                result[ni, kk + 1] = (((packed >> 4) & 0x0F) - 8) * scale
+                q0 = packed & 0x0F
+                q1 = (packed >> 4) & 0x0F
+                result[ni, kk] = (q0 - 16 if q0 >= 8 else q0) * scale
+                result[ni, kk + 1] = (q1 - 16 if q1 >= 8 else q1) * scale
     return result
 
 
@@ -145,18 +150,8 @@ def moe_torch(input_data, expert_ids, weights, gate_proj, up_proj, down_proj):
 
 def available_backends():
     backends = []
-    if hasattr(kt_kernel_ext.moe, "AVX2RawInt4_MOE"):
-        backends.append(("AVX2RawInt4_MOE", kt_kernel_ext.moe.AVX2RawInt4_MOE, 0.12))
-
-    if hasattr(kt_kernel_ext.moe, "AVXVNNI256RawInt4_MOE"):
-        has_avx_vnni = False
-        try:
-            with open("/proc/cpuinfo", "r") as f:
-                has_avx_vnni = any(("avx_vnni" in line or "avxvnni" in line) for line in f if line.startswith("flags"))
-        except OSError:
-            has_avx_vnni = False
-        if has_avx_vnni:
-            backends.append(("AVXVNNI256RawInt4_MOE", kt_kernel_ext.moe.AVXVNNI256RawInt4_MOE, 0.20))
+    if hasattr(kt_kernel_ext.moe, "AVX2RawInt4Packed_MOE"):
+        backends.append(("AVX2RawInt4Packed_MOE", kt_kernel_ext.moe.AVX2RawInt4Packed_MOE, 0.12))
     return backends
 
 
@@ -279,6 +274,38 @@ def test_rawint4_accuracy():
         run_backend_accuracy_test(backend_name, backend_cls, threshold, qlen=16)
 
 
+def _pack_twos_complement_int4(weights):
+    return [((weights[i + 1] & 0x0F) << 4) | (weights[i] & 0x0F) for i in range(0, len(weights), 2)]
+
+
+def test_avx2_packed_scalar_matches_simd_group_dot():
+    simd_dot = kt_kernel_ext.moe._avx2_rawint4_packed_test_dot
+    rng = random.Random(0)
+    cases = [
+        (
+            [-8 if i % 2 == 0 else 7 for i in range(group_size)],
+            [-127 if i % 2 == 0 else 127 for i in range(group_size)],
+        )
+    ]
+    cases.extend(
+        (
+            [rng.randint(-8, 7) for _ in range(group_size)],
+            [rng.randint(-127, 127) for _ in range(group_size)],
+        )
+        for _ in range(8)
+    )
+
+    for weights, activations in cases:
+        result = simd_dot(_pack_twos_complement_int4(weights), activations)
+        expected_dot = sum(a * w for a, w in zip(activations, weights))
+        expected_weight_sum = sum(weights)
+        assert result["unpacked"] == weights
+        assert result["weight_sum"] == expected_weight_sum
+        assert result["biased_dot"] - 128 * expected_weight_sum == expected_dot
+        assert result["corrected_dot"] == expected_dot
+        assert result["scalar_dot"] == expected_dot
+
+
 def test_rawint4_backend_selection_falls_back_to_avx2_for_large_group_size(monkeypatch):
     amx_utils = load_amx_utils()
     fake_amx_backend = object()
@@ -290,12 +317,25 @@ def test_rawint4_backend_selection_falls_back_to_avx2_for_large_group_size(monke
     monkeypatch.setattr(amx_utils, "AVXVNNI256RawInt4_MOE", fake_avxvnni_backend)
     monkeypatch.setattr(amx_utils, "_HAS_RAWINT4_SUPPORT", False)
     monkeypatch.setattr(amx_utils, "_HAS_AVX2_RAWINT4_SUPPORT", True)
+    monkeypatch.setattr(amx_utils, "_HAS_AVX2_RAW_INT4_PACKED_SUPPORT", False)
     monkeypatch.setattr(amx_utils, "_HAS_AVXVNNI256_RAW_INT4_SUPPORT", True)
     monkeypatch.setattr(amx_utils, "_HOST_HAS_AVX_VNNI", True)
     monkeypatch.delenv("KT_RAWINT4_BACKEND", raising=False)
 
     assert amx_utils._select_rawint4_backend(512) is fake_avx2_backend
     assert amx_utils._select_rawint4_backend(128) is fake_avxvnni_backend
+
+
+@pytest.mark.parametrize("backend_name", ["avx2", "avx2_packed"])
+def test_rawint4_backend_selection_forced_avx2_uses_packed(monkeypatch, backend_name):
+    amx_utils = load_amx_utils()
+    fake_packed_backend = object()
+
+    monkeypatch.setattr(amx_utils, "AVX2RawInt4Packed_MOE", fake_packed_backend)
+    monkeypatch.setattr(amx_utils, "_HAS_AVX2_RAW_INT4_PACKED_SUPPORT", True)
+    monkeypatch.setenv("KT_RAWINT4_BACKEND", backend_name)
+
+    assert amx_utils._select_rawint4_backend(128) is fake_packed_backend
 
 
 def test_rawint4_backend_selection_rejects_forced_avxvnni_with_large_group_size(monkeypatch):

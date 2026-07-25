@@ -64,6 +64,7 @@ static const bool _is_plain_ = false;
 #include "operators/avx2/mxfp8-moe.hpp"
 #include "operators/avx2/rawint4-moe.hpp"
 #include "operators/avx2/rawint4_avxvnni-moe.hpp"
+#include "operators/avx2/rawint4_packed_avx2-moe.hpp"
 #include "operators/avx2/rawint4_packed_avx512vnni-moe.hpp"
 #endif
 
@@ -827,6 +828,44 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
   bind_moe_module<AVX2_FP8_MOE_TP<avx2::GemmKernelAVX2FP8>>(moe_module, "AVX2FP8_MOE");
   bind_moe_module<AVX2_GPTQ_INT4_MOE_TP<avx2::GemmKernelAVX2GPTQInt4>>(moe_module, "AVX2GPTQInt4_MOE");
   bind_moe_module<AVX2_RAW_INT4_MOE_TP<avx2::GemmKernelAVX2RawInt4>>(moe_module, "AVX2RawInt4_MOE");
+  bind_moe_module<AVX2_RAW_INT4_PACKED_MOE_TP<avx2_rawint4_packed::GemmKernelAVX2RawInt4Packed>>(
+      moe_module, "AVX2RawInt4Packed_MOE");
+  moe_module.def(
+      "_avx2_rawint4_packed_test_dot",
+      [](const std::vector<uint8_t>& packed, const std::vector<int>& activations) {
+        constexpr int group_size = 128;
+        if (packed.size() != group_size / 2 || activations.size() != group_size) {
+          throw py::value_error("expected 64 packed bytes and 128 signed activations");
+        }
+
+        alignas(32) std::array<uint8_t, group_size> activations_u8{};
+        std::vector<int> unpacked(group_size);
+        int scalar_dot = 0;
+        int weight_sum = 0;
+        for (int i = 0; i < group_size; ++i) {
+          const int activation = activations[i];
+          if (activation < -127 || activation > 127) {
+            throw py::value_error("activations must be in [-127, 127]");
+          }
+          const int nibble = (i & 1) ? ((packed[i / 2] >> 4) & 0x0F) : (packed[i / 2] & 0x0F);
+          const int weight = nibble >= 8 ? nibble - 16 : nibble;
+          unpacked[i] = weight;
+          activations_u8[i] = (uint8_t)(activation + 128);
+          scalar_dot += activation * weight;
+          weight_sum += weight;
+        }
+
+        const int biased_dot =
+            avx2_rawint4_packed::dot_product_u8_int4(activations_u8.data(), packed.data(), group_size);
+        py::dict result;
+        result["unpacked"] = unpacked;
+        result["weight_sum"] = weight_sum;
+        result["biased_dot"] = biased_dot;
+        result["corrected_dot"] = biased_dot - 128 * weight_sum;
+        result["scalar_dot"] = scalar_dot;
+        return result;
+      },
+      py::arg("packed"), py::arg("activations"));
   bind_moe_module<AVX2_MXFP4_MOE_TP<avx2::GemmKernelAVX2MXFP4>>(moe_module, "AVX2MXFP4_MOE");
   bind_moe_module<AVX2_MXFP8_MOE_TP<avx2::GemmKernelAVX2MXFP8>>(moe_module, "AVX2MXFP8_MOE");
   bind_moe_module<AVXVNNI256_GPTQ_INT4_MOE_TP<avxvnni::GemmKernelAVXVNNI256GPTQInt4>>(moe_module,

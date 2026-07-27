@@ -237,6 +237,14 @@ class AVX2_MOE_BASE {
     derived_const()->write_weights_to_buffer(std::forward<Args>(args)...);
   }
 
+  // Three-tier expert store: TP_MOE holds its partitions as the CRTP BASE type,
+  // so per-expert staging has to be forwarded to the derived backend the same
+  // way load_weights and write_weights_to_buffer are.
+  template <typename... Args>
+  void load_one_expert(Args&&... args) {
+    derived()->load_one_expert(std::forward<Args>(args)...);
+  }
+
   template <typename... Args>
   void write_weights_to_buffer_single_thread(Args&&... args) const {
     derived_const()->write_weights_to_buffer_single_thread(std::forward<Args>(args)...);

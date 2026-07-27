@@ -499,6 +499,21 @@ class AVX512_RAW_INT4_PACKED_MOE_TP : public AVX2_MOE_BASE<T, AVX512_RAW_INT4_PA
     convert_or_copy(dst, src, count);
   }
 
+  // Three-tier expert store: stage ONE expert whose TP slice has already been
+  // gathered by the caller. Same work as the per-expert body of load_weights()
+  // above, minus the flat-buffer indexing — from_raw_mat copies the packed
+  // nibbles verbatim, converts the bf16 group scales to fp32, and recomputes
+  // the int16 weight_sums. Callable on a live layer between decode steps; the
+  // expert must be masked out (skipped) while this runs.
+  void load_one_expert(int expert_idx, const uint8_t* gate_src, const ggml_bf16_t* gate_scale_src,
+                       const uint8_t* up_src, const ggml_bf16_t* up_scale_src, const uint8_t* down_src,
+                       const ggml_bf16_t* down_scale_src, int ith, int nth) {
+    if (expert_idx < 0 || expert_idx >= config_.expert_num) return;
+    gate_bb_[expert_idx]->from_raw_mat(gate_src, gate_scale_src, ith, nth);
+    up_bb_[expert_idx]->from_raw_mat(up_src, up_scale_src, ith, nth);
+    down_bb_[expert_idx]->from_raw_mat(down_src, down_scale_src, ith, nth);
+  }
+
   // Stream this CPU-TP partition's slice of one expert into the GPU cutlass W4A8
   // staging buffers for the kt full-GPU prefill path. The packed backend keeps
   // weights in the same [N, K/2] packed int4 layout as the on-disk W4AFP8 export
@@ -864,6 +879,71 @@ class TP_MOE<AVX512_RAW_INT4_PACKED_MOE_TP<K>>
     });
 
     this->weights_loaded = true;
+  }
+
+  // --- three-tier expert store: promote ONE expert into the CPU store -------
+  // Same gather as load_weights (gate/up are a contiguous N-slice, down needs a
+  // column gather across the TP-sliced K) but for a single expert, reading
+  // straight from the caller's mmap'd safetensors instead of a whole-layer temp
+  // buffer. Runs on the CPU pool between decode steps; the expert must still be
+  // masked out while it executes.
+  //
+  // Sources are the on-disk W4AFP8 layout for one expert:
+  //   gate/up   [intermediate_size, hidden_size/2] packed int4
+  //   down      [hidden_size, intermediate_size/2] packed int4
+  //   *_scale   bf16 group scales matching each
+  void load_expert(int expert_id, uintptr_t gate_ptr, uintptr_t up_ptr, uintptr_t down_ptr, uintptr_t gate_scale_ptr,
+                   uintptr_t up_scale_ptr, uintptr_t down_scale_ptr) {
+    auto& config = this->config;
+    auto pool = config.pool;
+    const int group_size = config.quant_config.group_size;
+    if (group_size == 0) throw std::runtime_error("AVX-512 PACKED RAWINT4 requires group_size > 0");
+    if (expert_id < 0 || expert_id >= config.expert_num)
+      throw std::runtime_error("load_expert: expert_id out of range");
+
+    pool->dispense_backend()->do_numa_job([&, this](int i) {
+      auto& tpc = this->tps[i]->config_;
+      const size_t weight_elem_count = (size_t)tpc.intermediate_size * tpc.hidden_size;
+      const size_t scales_elem_count = ((size_t)tpc.hidden_size / group_size) * tpc.intermediate_size;
+
+      // Gate/Up: this partition's contiguous slice along N (intermediate).
+      const uint8_t* gate_src = (const uint8_t*)gate_ptr + ((i * weight_elem_count) >> 1);
+      const uint8_t* up_src = (const uint8_t*)up_ptr + ((i * weight_elem_count) >> 1);
+      const ggml_bf16_t* gate_sc_src = (const ggml_bf16_t*)gate_scale_ptr + i * scales_elem_count;
+      const ggml_bf16_t* up_sc_src = (const ggml_bf16_t*)up_scale_ptr + i * scales_elem_count;
+
+      // Down: gather this partition's K-slice out of every hidden row.
+      std::vector<uint8_t> down_buf(weight_elem_count >> 1);
+      std::vector<ggml_bf16_t> down_scale_buf(scales_elem_count);
+      const uint8_t* down_full = (const uint8_t*)down_ptr;
+      const ggml_bf16_t* down_scale_full = (const ggml_bf16_t*)down_scale_ptr;
+      for (size_t col = 0; col < (size_t)config.hidden_size; col++) {
+        std::memcpy(down_buf.data() + ((col * tpc.intermediate_size) >> 1),
+                    down_full + ((col * config.intermediate_size + i * tpc.intermediate_size) >> 1),
+                    tpc.intermediate_size >> 1);
+        std::memcpy(down_scale_buf.data() + col * (tpc.intermediate_size / group_size),
+                    down_scale_full + (col * (config.intermediate_size / group_size) +
+                                       i * (tpc.intermediate_size / group_size)),
+                    sizeof(ggml_bf16_t) * (tpc.intermediate_size / group_size));
+      }
+
+      const int nth = K::recommended_nth(tpc.intermediate_size);
+      pool->get_subpool(i)->do_work_stealing_job(
+          nth, nullptr,
+          [&, i](int ith) {
+            this->tps[i]->load_one_expert(expert_id, gate_src, gate_sc_src, up_src, up_sc_src, down_buf.data(),
+                                          down_scale_buf.data(), ith, nth);
+          },
+          nullptr);
+    });
+  }
+
+  // Three-tier expert store: drop one expert from host RAM across every NUMA
+  // partition. Pairs with load_expert; see AVX2_MOE_BASE::release_expert for
+  // why the virtual mapping survives and a stray read yields zeros.
+  void release_expert(int expert_id) {
+    this->config.pool->dispense_backend()->do_numa_job(
+        [&, this](int i) { this->tps[i]->release_expert(expert_id); });
   }
 
   void write_weight_scale_to_buffer(int gpu_tp_count, int expert_id, const std::vector<uintptr_t>& w13_weight_ptrs,

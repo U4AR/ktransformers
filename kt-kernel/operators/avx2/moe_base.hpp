@@ -12,6 +12,7 @@
 #define CPUINFER_OPERATOR_AVX2_MOE_BASE_H
 
 #include <immintrin.h>
+#include <sys/mman.h>  // madvise: three-tier expert store eviction
 
 #include <algorithm>
 #include <cassert>
@@ -63,6 +64,21 @@ class AVX2_MOE_BASE {
   std::vector<std::shared_ptr<typename T::BufferC>> down_bc_;
 
   std::vector<void*> owned_aligned_allocs_;
+
+  // Three-tier expert store: the page-aligned extent of each expert's three
+  // BufferB allocations, so one expert can be dropped from host RAM without
+  // touching its neighbours. Populated in the constructor alongside the allocs.
+  static constexpr size_t kPageSize = 4096;
+  static size_t page_round_up(size_t n) { return (n + kPageSize - 1) & ~(kPageSize - 1); }
+  struct ExpertBBExtent {
+    void* gate_ptr;
+    size_t gate_bytes;
+    void* up_ptr;
+    size_t up_bytes;
+    void* down_ptr;
+    size_t down_bytes;
+  };
+  std::vector<ExpertBBExtent> expert_bb_extents_;
 
   size_t pool_count_ = 0;
   size_t gate_up_ba_pool_bytes_ = 0;
@@ -119,23 +135,35 @@ class AVX2_MOE_BASE {
       down_ba_.push_back(make_buffer_a(config_.max_len, config_.intermediate_size, nullptr));
       down_bc_.push_back(make_buffer_c(config_.max_len, config_.hidden_size, nullptr));
 
-      void* gate_bb_ptr = std::aligned_alloc(
-          64, (buffer_b_required_size(config_.intermediate_size, config_.hidden_size) + 63) & ~63ULL);
+      // PAGE-aligned, page-multiple allocations (was 64B): the three-tier
+      // expert store evicts an expert with madvise(MADV_DONTNEED), which only
+      // frees whole pages. At 64B alignment the first and last page of each
+      // buffer are shared with a neighbour and cannot be released, so ~8 KiB
+      // per expert would leak and, worse, a partially-released buffer would be
+      // indistinguishable from a resident one. These are ~6 MiB allocations;
+      // rounding up to a page costs nothing.
+      const size_t gate_up_bytes =
+          page_round_up(buffer_b_required_size(config_.intermediate_size, config_.hidden_size));
+      const size_t down_bytes =
+          page_round_up(buffer_b_required_size(config_.hidden_size, config_.intermediate_size));
+
+      void* gate_bb_ptr = std::aligned_alloc(kPageSize, gate_up_bytes);
       if (!gate_bb_ptr) throw std::runtime_error("aligned_alloc failed for gate BufferB");
       owned_aligned_allocs_.push_back(gate_bb_ptr);
       gate_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, gate_bb_ptr));
 
-      void* up_bb_ptr = std::aligned_alloc(
-          64, (buffer_b_required_size(config_.intermediate_size, config_.hidden_size) + 63) & ~63ULL);
+      void* up_bb_ptr = std::aligned_alloc(kPageSize, gate_up_bytes);
       if (!up_bb_ptr) throw std::runtime_error("aligned_alloc failed for up BufferB");
       owned_aligned_allocs_.push_back(up_bb_ptr);
       up_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, up_bb_ptr));
 
-      void* down_bb_ptr = std::aligned_alloc(
-          64, (buffer_b_required_size(config_.hidden_size, config_.intermediate_size) + 63) & ~63ULL);
+      void* down_bb_ptr = std::aligned_alloc(kPageSize, down_bytes);
       if (!down_bb_ptr) throw std::runtime_error("aligned_alloc failed for down BufferB");
       owned_aligned_allocs_.push_back(down_bb_ptr);
       down_bb_.push_back(make_buffer_b(config_.hidden_size, config_.intermediate_size, down_bb_ptr));
+
+      expert_bb_extents_.push_back({gate_bb_ptr, gate_up_bytes, up_bb_ptr, gate_up_bytes,
+                                    down_bb_ptr, down_bytes});
     }
 
     pool_count_ = config_.max_len * config_.num_experts_per_tok + config_.expert_num * T::M_STEP;
@@ -157,6 +185,25 @@ class AVX2_MOE_BASE {
 
   ~AVX2_MOE_BASE() {
     for (void* p : owned_aligned_allocs_) std::free(p);
+  }
+
+  // --- three-tier expert store ------------------------------------------
+  // Drop one expert's weights from host RAM. The virtual address stays mapped
+  // (every expert's BufferB is allocated up front, whether or not it is ever
+  // staged), so nothing that holds a pointer is invalidated; only the physical
+  // pages go back to the kernel. A later load_expert() faults them in again.
+  //
+  // Safe ONLY while the expert is not routed to: the caller must clear its bit
+  // in gpu_experts_mask (kt's "skip this expert" mask) BEFORE calling, and the
+  // CPU pool must be idle. Touching a released buffer reads zeros, not garbage
+  // from another expert, which is why this is a safe failure mode rather than
+  // silent corruption.
+  void release_expert(int expert_id) {
+    if (expert_id < 0 || (size_t)expert_id >= expert_bb_extents_.size()) return;
+    const auto& e = expert_bb_extents_[expert_id];
+    ::madvise(e.gate_ptr, e.gate_bytes, MADV_DONTNEED);
+    ::madvise(e.up_ptr, e.up_bytes, MADV_DONTNEED);
+    ::madvise(e.down_ptr, e.down_bytes, MADV_DONTNEED);
   }
 
   void warm_up() {

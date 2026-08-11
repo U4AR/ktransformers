@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <memory>
 #include <queue>
 #include <thread>
 #include <vector>
@@ -24,16 +25,23 @@ class TaskQueue {
   ~TaskQueue();
 
   void enqueue(std::function<void()>);
+  void enqueue_raw(void (*task)(void*), void* context);
 
   void sync(size_t allow_n_pending);
 
  private:
   struct Node {
     std::function<void()> task;
+    void (*raw_task)(void*) = nullptr;
+    void* raw_context = nullptr;
+    bool pooled = false;
+    unsigned long long enqueue_ns = 0;
     std::atomic<Node*> next;
     Node() : task(nullptr), next(nullptr) {}
     Node(const std::function<void()>& t) : task(t), next(nullptr) {}
   };
+
+  static constexpr size_t kNodePoolSize = 256;
 
   std::atomic<Node*> head;
   std::atomic<Node*> tail;
@@ -42,8 +50,14 @@ class TaskQueue {
   std::thread workerThread;
   std::mutex mtx;
   std::condition_variable cv;
+  std::unique_ptr<Node[]> node_pool;
+  std::vector<Node*> free_nodes;
+  std::mutex node_pool_mtx;
 
   void worker();
+  Node* acquire_node();
+  void release_node(Node* node);
+  void push_node(Node* node);
 };
 
 #endif

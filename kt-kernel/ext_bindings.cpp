@@ -22,6 +22,7 @@
 #include <cstring>
 
 #include "cpu_backend/cpuinfer.h"
+#include "cpu_backend/cpu_expert_opts.h"
 #include "cpu_backend/worker_pool.h"
 #include "operators/common.hpp"
 
@@ -233,10 +234,24 @@ class MOEBindings {
       intptr_t output;
       bool incremental;
     };
+    static void work(void* args) {
+      Args* args_ = (Args*)args;
+      args_->moe->forward_binding(args_->qlen, args_->k, args_->expert_ids, args_->weights, args_->input,
+                                  args_->output, args_->incremental);
+    }
     static void inner(void* args) {
       Args* args_ = (Args*)args;
-      args_->cpuinfer->enqueue(&TP_MOE<T>::forward_binding, args_->moe, args_->qlen, args_->k, args_->expert_ids,
-                               args_->weights, args_->input, args_->output, args_->incremental);
+      const auto profile_start = KTCpuExpertProfile::enabled() ? KTCpuExpertProfile::now_ns() : 0;
+      if (kt_cpu_expert_opt_enabled("queue")) {
+        args_->cpuinfer->task_queue_->enqueue_raw(&work, args_);
+      } else {
+        args_->cpuinfer->enqueue(&TP_MOE<T>::forward_binding, args_->moe, args_->qlen, args_->k, args_->expert_ids,
+                                 args_->weights, args_->input, args_->output, args_->incremental);
+      }
+      if (profile_start) {
+        KTCpuExpertProfile::add(KTCpuExpertProfile::submit_callback_ns,
+                                KTCpuExpertProfile::now_ns() - profile_start);
+      }
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE<T>> moe, intptr_t qlen, int k,
                                                             intptr_t expert_ids, intptr_t weights, intptr_t input,
@@ -532,6 +547,20 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
       }
     };
     moe_cls.def("release_expert_task", &ReleaseExpertBindings::cpuinfer_interface, py::arg("expert_id"));
+  }
+
+  // Expert-streaming hybrid: hand Python the CPU store's addressing so it can
+  // pin the pages once at boot and gather experts out of them in place at decode
+  // time. These are plain reads of already-loaded pointers, so unlike the
+  // load/release pair they do NOT go through cpuinfer->enqueue — there is no
+  // work to schedule against the CPU backend and nothing to race.
+  // Origin: expert-streaming-hybrid (Stage C in-graph UVA gather).
+  if constexpr (requires { &MoeClass::expert_store_ptrs; }) {
+    moe_cls.def("expert_store_ptrs", &MoeClass::expert_store_ptrs);
+    moe_cls.def("expert_store_bytes", &MoeClass::expert_store_bytes);
+    moe_cls.def("expert_store_shm_names", &MoeClass::expert_store_shm_names);
+    moe_cls.def("expert_store_shm_sizes", &MoeClass::expert_store_shm_sizes);
+    moe_cls.def("expert_store_offsets", &MoeClass::expert_store_offsets);
   }
 
   if constexpr (requires { &MoeClass::write_weight_scale_to_buffer; }) {

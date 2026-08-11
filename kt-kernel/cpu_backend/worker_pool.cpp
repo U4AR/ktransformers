@@ -21,6 +21,7 @@
 #include <stdexcept>
 
 #include "hwloc.h"
+#include "cpu_expert_opts.h"
 
 thread_local int WorkerPool::thread_local_id = -1;
 
@@ -183,8 +184,12 @@ void InNumaPool::process_tasks(int thread_id) {
       break;
     }
 
-    int block = (rem + worker_count - 1) / worker_count;
-    block = 1;
+    int block = 1;
+    if (kt_cpu_expert_opt_enabled("scheduler")) {
+      // The old unconditional `block = 1` discarded this guided policy and
+      // made every small output shard contend on curr_.
+      block = (rem + worker_count - 1) / worker_count;
+    }
     int task_id = curr_.fetch_add(block, std::memory_order_acq_rel);
     if (task_id >= end_) {
       break;

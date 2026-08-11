@@ -29,6 +29,8 @@
 #include <vector>
 
 #include "../../cpu_backend/shared_mem_buffer.h"
+#include "../../cpu_backend/expert_store_shm.h"
+#include "../../cpu_backend/cpu_expert_opts.h"
 #include "../../cpu_backend/worker_pool.h"
 #include "../common.hpp"
 #include "../moe-tp.hpp"
@@ -64,6 +66,13 @@ class AVX2_MOE_BASE {
   std::vector<std::shared_ptr<typename T::BufferC>> down_bc_;
 
   std::vector<void*> owned_aligned_allocs_;
+
+  // Cross-process backing for this partition's expert store (KT_STORE_SHM=1).
+  // `expert_shm_offsets_` is 3 entries per expert -- gate, up, down -- in
+  // allocation order, so another process can rebuild every pointer from its own
+  // mapping base. Offsets, not pointers: the reader maps at a different address.
+  ExpertStoreShm store_shm_;
+  std::vector<size_t> expert_shm_offsets_;
 
   // Three-tier expert store: the page-aligned extent of each expert's three
   // BufferB allocations, so one expert can be dropped from host RAM without
@@ -121,6 +130,20 @@ class AVX2_MOE_BASE {
     for (int i = 0; i < config_.max_len; i++) {
       m_local_pos_[i].resize(config_.num_experts_per_tok);
     }
+    // Size and create the shared segment before the per-expert loop, since the
+    // bump allocator needs its full extent up front. ftruncate reserves address
+    // space only -- physical pages still arrive on first touch, so an expert
+    // that is never staged (a GPU-tier one) costs nothing here, exactly as with
+    // the private-heap path.
+    if (ExpertStoreShm::enabled()) {
+      const size_t gate_up_b =
+          page_round_up(buffer_b_required_size(config_.intermediate_size, config_.hidden_size));
+      const size_t down_b =
+          page_round_up(buffer_b_required_size(config_.hidden_size, config_.intermediate_size));
+      const size_t total = config_.expert_num * (2 * gate_up_b + down_b) + kPageSize;
+      store_shm_.create(config_.layer_idx, tp_part_idx, total);
+    }
+
     m_expert_id_map_.resize(config_.expert_num);
     m_local_num_.resize(config_.expert_num);
     m_local_input_ptr_.resize(config_.expert_num);
@@ -147,19 +170,43 @@ class AVX2_MOE_BASE {
       const size_t down_bytes =
           page_round_up(buffer_b_required_size(config_.hidden_size, config_.intermediate_size));
 
-      void* gate_bb_ptr = std::aligned_alloc(kPageSize, gate_up_bytes);
-      if (!gate_bb_ptr) throw std::runtime_error("aligned_alloc failed for gate BufferB");
-      owned_aligned_allocs_.push_back(gate_bb_ptr);
+      // KT_STORE_SHM=1 carves these out of a named POSIX segment instead of the
+      // private heap, so a GPU in ANOTHER process (rank 1 under TP>1) can map
+      // and gather from them. Same alignment, same order, same first-touch NUMA
+      // placement; only the backing changes. Falls through to aligned_alloc
+      // when the segment is inactive, which is the default.
+      // Origin: expert-streaming-hybrid (Stage C per-card gather).
+      if (store_shm_.active() && expert_shm_offsets_.empty()) {
+        expert_shm_offsets_.reserve(config_.expert_num * 3);
+      }
+      void* gate_bb_ptr = store_shm_.take(gate_up_bytes, kPageSize);
+      if (gate_bb_ptr) {
+        expert_shm_offsets_.push_back(store_shm_.last_offset());
+      } else {
+        gate_bb_ptr = std::aligned_alloc(kPageSize, gate_up_bytes);
+        if (!gate_bb_ptr) throw std::runtime_error("aligned_alloc failed for gate BufferB");
+        owned_aligned_allocs_.push_back(gate_bb_ptr);
+      }
       gate_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, gate_bb_ptr));
 
-      void* up_bb_ptr = std::aligned_alloc(kPageSize, gate_up_bytes);
-      if (!up_bb_ptr) throw std::runtime_error("aligned_alloc failed for up BufferB");
-      owned_aligned_allocs_.push_back(up_bb_ptr);
+      void* up_bb_ptr = store_shm_.take(gate_up_bytes, kPageSize);
+      if (up_bb_ptr) {
+        expert_shm_offsets_.push_back(store_shm_.last_offset());
+      } else {
+        up_bb_ptr = std::aligned_alloc(kPageSize, gate_up_bytes);
+        if (!up_bb_ptr) throw std::runtime_error("aligned_alloc failed for up BufferB");
+        owned_aligned_allocs_.push_back(up_bb_ptr);
+      }
       up_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, up_bb_ptr));
 
-      void* down_bb_ptr = std::aligned_alloc(kPageSize, down_bytes);
-      if (!down_bb_ptr) throw std::runtime_error("aligned_alloc failed for down BufferB");
-      owned_aligned_allocs_.push_back(down_bb_ptr);
+      void* down_bb_ptr = store_shm_.take(down_bytes, kPageSize);
+      if (down_bb_ptr) {
+        expert_shm_offsets_.push_back(store_shm_.last_offset());
+      } else {
+        down_bb_ptr = std::aligned_alloc(kPageSize, down_bytes);
+        if (!down_bb_ptr) throw std::runtime_error("aligned_alloc failed for down BufferB");
+        owned_aligned_allocs_.push_back(down_bb_ptr);
+      }
       down_bb_.push_back(make_buffer_b(config_.hidden_size, config_.intermediate_size, down_bb_ptr));
 
       expert_bb_extents_.push_back({gate_bb_ptr, gate_up_bytes, up_bb_ptr, gate_up_bytes,
@@ -250,6 +297,33 @@ class AVX2_MOE_BASE {
     derived_const()->write_weights_to_buffer_single_thread(std::forward<Args>(args)...);
   }
 
+  // Expert-streaming hybrid: same CRTP forwarding, but these RETURN a value, so
+  // the forwarder cannot be the void one above. Only backends that define them
+  // (currently the packed AVX-512 RAWINT4 one) are ever instantiated here — the
+  // pybind side is SFINAE-gated on the outer TP_MOE method, not on these.
+  // Origin: expert-streaming-hybrid (Stage C in-graph UVA gather).
+  template <typename... Args>
+  auto expert_host_ptrs(Args&&... args) const {
+    return derived_const()->expert_host_ptrs(std::forward<Args>(args)...);
+  }
+
+  // Cross-process addressing for this partition's store. Empty name = the
+  // segment is off and only same-process (rank 0) gathers are possible.
+  const std::string& store_shm_name() const { return store_shm_.name(); }
+  size_t store_shm_size() const { return store_shm_.size(); }
+  void* store_shm_base() const { return store_shm_.base(); }
+  const std::vector<size_t>& expert_shm_offsets() const { return expert_shm_offsets_; }
+
+  template <typename... Args>
+  auto expert_host_offsets(Args&&... args) const {
+    return derived_const()->expert_host_offsets(std::forward<Args>(args)...);
+  }
+
+  template <typename... Args>
+  auto expert_host_bytes(Args&&... args) const {
+    return derived_const()->expert_host_bytes(std::forward<Args>(args)...);
+  }
+
   void forward_prefill(int qlen, int k, const int64_t* expert_ids, const float* weights, const void* input,
                        void* output) {
     auto pool = config_.pool->get_subpool(tp_part_idx);
@@ -270,6 +344,11 @@ class AVX2_MOE_BASE {
         m_expert_id_map_[activated_expert] = i;
         activated_expert++;
       }
+    }
+
+    if (activated_expert == 0 && kt_cpu_expert_opt_enabled("empty_fastpath")) {
+      std::memset(output, 0, (size_t)qlen * config_.hidden_size * sizeof(float));
+      return;
     }
 
     // Assign pool memory to buffers
@@ -420,6 +499,11 @@ class AVX2_MOE_BASE {
       m_local_pos_[0][i] = 0;
       m_local_num_[expert_ids[i]] = qlen;
       activated_expert++;
+    }
+
+    if (activated_expert == 0 && kt_cpu_expert_opt_enabled("empty_fastpath")) {
+      std::memset(output, 0, (size_t)config_.hidden_size * sizeof(float));
+      return;
     }
 
     size_t offset = 0;

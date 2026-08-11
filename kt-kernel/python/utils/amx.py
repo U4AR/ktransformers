@@ -723,22 +723,34 @@ class NativeMoEWrapper(BaseMoEWrapper):
                 continue
         raise ValueError(f"no expert prefix resolves for layer {self.layer_idx}")
 
-    def promote_expert(self, expert_id: int):
-        """Stage one expert into the CPU store, reading it off disk now.
+    def read_expert(self, expert_id: int):
+        """Read one expert's six tensors off disk. Pure I/O + memcpy: touches no
+        kt state, so it is safe to call from a BACKGROUND thread while tokens
+        are being generated. Pair with stage_expert() on the forward thread.
 
-        The caller must have cleared the expert's bit in gpu_experts_mask (kt's
-        skip mask) so nothing routes to it while the buffers are being written,
-        and must set the bit back to resident only after this returns.
+        Splitting promote_expert in two is the whole point: a promotion is
+        ~19 MiB of disk read that needs nothing from kt, bolted to a repack that
+        must serialise with the MoE forward. Only the first half can overlap
+        generation, and it can only overlap if a caller can reach it on its own.
         """
         if self.loader is None:
             self.loader = NativeMoEWrapper._native_loader_instance
         if self.loader is None or not hasattr(self.loader, "load_one_expert"):
             raise RuntimeError(
-                "promote_expert needs a loader with load_one_expert "
+                "read_expert needs a loader with load_one_expert "
                 "(CompressedSafeTensorLoader); is KT_TIER_KEEP_LOADER=1 set?"
             )
-        w = self.loader.load_one_expert(self._expert_base_key(), int(expert_id))
-        # Tensors must outlive the C++ copy: submit + sync before they drop.
+        return self.loader.load_one_expert(self._expert_base_key(), int(expert_id))
+
+    def stage_expert(self, expert_id: int, w):
+        """Write already-read weights into the CPU store. This is the part that
+        MUST serialise with the MoE pool -- the CPUInfer backend is shared, so a
+        concurrent submit from another thread would race the forward's own.
+
+        The caller must have cleared the expert's bit in gpu_experts_mask (kt's
+        skip mask) so nothing routes to it while the buffers are written, and
+        must set the bit back only after this returns.
+        """
         self.cpu_infer.submit(
             self.moe.load_expert_task(
                 expert_id=int(expert_id),
@@ -750,7 +762,14 @@ class NativeMoEWrapper(BaseMoEWrapper):
                 down_scale_ptr=w["down_scale"].data_ptr(),
             )
         )
+        # Tensors must outlive the copy, so sync before the caller drops them.
         self.cpu_infer.sync()
+
+    def promote_expert(self, expert_id: int, weights=None):
+        """Read (unless pre-read) + stage, in one call. Prefer read_expert on a
+        background thread + stage_expert on the forward thread."""
+        w = weights if weights is not None else self.read_expert(expert_id)
+        self.stage_expert(expert_id, w)
         del w
 
     def evict_expert(self, expert_id: int):

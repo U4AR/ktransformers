@@ -53,6 +53,7 @@
 #include <memory>
 #include <stdexcept>
 
+#include "../../cpu_backend/cpu_expert_profile.h"
 #include "avx2_bf16_utils.hpp"
 #include "moe_base.hpp"
 
@@ -145,15 +146,40 @@ struct GemmKernelAVX512RawInt4Packed {
 
   struct BufferA {
     ggml_bf16_t* data = nullptr;
+    uint8_t* quantized = nullptr;
+    float* quant_scales = nullptr;
     size_t max_m = 0;
     size_t k = 0;
+    int group_size = 0;
+    int num_groups = 0;
 
     BufferA() = default;
-    BufferA(size_t m, size_t k_, void* ptr) : data((ggml_bf16_t*)ptr), max_m(m), k(k_) {}
+    BufferA(size_t m, size_t k_, int group_size_, void* ptr)
+        : max_m(m), k(k_), group_size(group_size_), num_groups((int)k_ / group_size_) {
+      set_data(ptr);
+    }
 
-    static size_t required_size(size_t m, size_t k) { return m * k * sizeof(ggml_bf16_t); }
+    static size_t required_size(size_t m, size_t k, int group_size) {
+      const size_t bf16_bytes = m * k * sizeof(ggml_bf16_t);
+      const size_t quant_bytes = m * k * sizeof(uint8_t);
+      const size_t scale_bytes = m * (k / group_size) * sizeof(float);
+      return bf16_bytes + quant_bytes + scale_bytes + 128;
+    }
 
-    void set_data(void* ptr) { data = (ggml_bf16_t*)ptr; }
+    void set_data(void* ptr) {
+      data = (ggml_bf16_t*)ptr;
+      if (ptr == nullptr) {
+        quantized = nullptr;
+        quant_scales = nullptr;
+        return;
+      }
+      uintptr_t cursor = (uintptr_t)ptr + max_m * k * sizeof(ggml_bf16_t);
+      cursor = (cursor + 63) & ~(uintptr_t)63;
+      quantized = (uint8_t*)cursor;
+      cursor += max_m * k * sizeof(uint8_t);
+      cursor = (cursor + 63) & ~(uintptr_t)63;
+      quant_scales = (float*)cursor;
+    }
 
     void from_mat(int m, const ggml_bf16_t* src, int ith, int nth) {
       if (ith == 0 && nth == 1) {
@@ -161,6 +187,24 @@ struct GemmKernelAVX512RawInt4Packed {
       } else {
         auto [m_start, m_end] = avx2::split_range(m, ith, nth);
         std::memcpy(data + m_start * k, src + m_start * k, (size_t)(m_end - m_start) * k * sizeof(ggml_bf16_t));
+      }
+
+      if (kt_cpu_expert_opt_enabled("prequant")) {
+        const auto quant_start = KTCpuExpertProfile::enabled() ? KTCpuExpertProfile::now_ns() : 0;
+        auto [m_start, m_end] = avx2::split_range(m, ith, nth);
+        for (int mi = m_start; mi < m_end; ++mi) {
+          const ggml_bf16_t* row = data + (size_t)mi * k;
+          uint8_t* qrow = quantized + (size_t)mi * k;
+          float* srow = quant_scales + (size_t)mi * num_groups;
+          for (int g = 0; g < num_groups; ++g) {
+            const int k_base = g * group_size;
+            srow[g] = quantize_activation_group_u8(row + k_base, group_size, qrow + k_base);
+          }
+        }
+        if (quant_start) {
+          KTCpuExpertProfile::add(KTCpuExpertProfile::activation_quant_ns,
+                                  KTCpuExpertProfile::now_ns() - quant_start);
+        }
       }
     }
   };
@@ -311,6 +355,8 @@ KT_AVX512_RAWINT4_PACKED_TARGET
 static inline void gemm_rawint4_packed_avx512(int m, int n, int k, GemmKernelAVX512RawInt4Packed::BufferA& a,
                                               GemmKernelAVX512RawInt4Packed::BufferB& b,
                                               GemmKernelAVX512RawInt4Packed::BufferC& c, int ith, int nth) {
+  const auto gemm_start = KTCpuExpertProfile::enabled() ? KTCpuExpertProfile::now_ns() : 0;
+  unsigned long long quant_ns = 0;
   (void)k;
   auto [n_start, n_end] = avx2::split_range(n, ith, nth);
   const int group_size = b.group_size;
@@ -329,7 +375,17 @@ static inline void gemm_rawint4_packed_avx512(int m, int n, int k, GemmKernelAVX
 
     for (int g = 0; g < num_groups; ++g) {
       const int k_base = g * group_size;
-      const float a_scale = quantize_activation_group_u8(a_row + k_base, group_size, a_u8.data());
+      const uint8_t* a_group;
+      float a_scale;
+      if (kt_cpu_expert_opt_enabled("prequant")) {
+        a_group = a.quantized + (size_t)mi * a.k + k_base;
+        a_scale = a.quant_scales[(size_t)mi * num_groups + g];
+      } else {
+        const auto quant_start = gemm_start ? KTCpuExpertProfile::now_ns() : 0;
+        a_scale = quantize_activation_group_u8(a_row + k_base, group_size, a_u8.data());
+        if (quant_start) quant_ns += KTCpuExpertProfile::now_ns() - quant_start;
+        a_group = a_u8.data();
+      }
       if (a_scale == 0.0f) {
         continue;
       }
@@ -339,7 +395,7 @@ static inline void gemm_rawint4_packed_avx512(int m, int n, int k, GemmKernelAVX
         // Packed weight row for output n, starting at this group (k_base/2 bytes in).
         const uint8_t* w_col = b.qweight_packed + (size_t)ni * row_bytes + (size_t)(k_base / 2);
         for (int kk = 0; kk < group_size; kk += 32) {
-          const __m256i a_vec = _mm256_load_si256((const __m256i*)(a_u8.data() + kk));
+          const __m256i a_vec = _mm256_load_si256((const __m256i*)(a_group + kk));
           const __m256i w_vec = unpack_int4_chunk(w_col + (kk / 2), mask0f, eight);
           acc = _mm256_dpbusd_epi32(acc, a_vec, w_vec);
         }
@@ -348,6 +404,10 @@ static inline void gemm_rawint4_packed_avx512(int m, int n, int k, GemmKernelAVX
         c_row[ni] += (float)dot * a_scale * b.scales[(size_t)ni * num_groups + g];
       }
     }
+  }
+  if (gemm_start) {
+    KTCpuExpertProfile::add(KTCpuExpertProfile::activation_quant_ns, quant_ns);
+    KTCpuExpertProfile::add(KTCpuExpertProfile::gemm_ns, KTCpuExpertProfile::now_ns() - gemm_start);
   }
 }
 
@@ -399,14 +459,16 @@ class AVX512_RAW_INT4_PACKED_MOE_TP : public AVX2_MOE_BASE<T, AVX512_RAW_INT4_PA
 
   ~AVX512_RAW_INT4_PACKED_MOE_TP() = default;
 
-  size_t buffer_a_required_size_impl(size_t m, size_t k) const { return T::BufferA::required_size(m, k); }
+  size_t buffer_a_required_size_impl(size_t m, size_t k) const {
+    return T::BufferA::required_size(m, k, config_.quant_config.group_size);
+  }
   size_t buffer_b_required_size_impl(size_t n, size_t k) const {
     return T::BufferB::required_size(n, k, config_.quant_config.group_size);
   }
   size_t buffer_c_required_size_impl(size_t m, size_t n) const { return T::BufferC::required_size(m, n); }
 
   std::shared_ptr<typename T::BufferA> make_buffer_a_impl(size_t m, size_t k, void* data) const {
-    return std::make_shared<typename T::BufferA>(m, k, data);
+    return std::make_shared<typename T::BufferA>(m, k, config_.quant_config.group_size, data);
   }
   std::shared_ptr<typename T::BufferB> make_buffer_b_impl(size_t n, size_t k, void* data) const {
     return std::make_shared<typename T::BufferB>(n, k, config_.quant_config.group_size, data);
@@ -512,6 +574,51 @@ class AVX512_RAW_INT4_PACKED_MOE_TP : public AVX2_MOE_BASE<T, AVX512_RAW_INT4_PA
     gate_bb_[expert_idx]->from_raw_mat(gate_src, gate_scale_src, ith, nth);
     up_bb_[expert_idx]->from_raw_mat(up_src, up_scale_src, ith, nth);
     down_bb_[expert_idx]->from_raw_mat(down_src, down_scale_src, ith, nth);
+  }
+
+  // Expose this TP partition's per-expert store addresses so a GPU-side gather
+  // can read the packed bytes IN PLACE, with no host-side staging copy. The
+  // flat `tpc.gate_proj` arrays built in load_weights() are temporaries and are
+  // deleted once the per-expert BufferBs are filled, so the persistent store is
+  // one allocation per expert per projection — the streaming path therefore
+  // needs a pointer TABLE, not a base+stride. Order matches expert_store_bytes:
+  //   {gate_w, gate_s, up_w, up_s, down_w, down_s}
+  // Weights are [N, K/2] packed int4; scales are fp32 [N, K/group_size].
+  // Returns empty for a GPU-tier expert, which is never staged on the CPU.
+  // Origin: expert-streaming-hybrid (Stage C in-graph UVA gather).
+  std::vector<uintptr_t> expert_host_ptrs(int expert_id) const {
+    if (expert_id < 0 || expert_id >= config_.expert_num || gate_bb_[expert_id] == nullptr ||
+        up_bb_[expert_id] == nullptr || down_bb_[expert_id] == nullptr) {
+      return {};
+    }
+    return {(uintptr_t)gate_bb_[expert_id]->qweight_packed, (uintptr_t)gate_bb_[expert_id]->scales,
+            (uintptr_t)up_bb_[expert_id]->qweight_packed,   (uintptr_t)up_bb_[expert_id]->scales,
+            (uintptr_t)down_bb_[expert_id]->qweight_packed, (uintptr_t)down_bb_[expert_id]->scales};
+  }
+
+  // The same six regions expressed as OFFSETS into this partition's shared
+  // segment. A reader in another process maps the segment at its own address,
+  // so pointers are useless to it; offsets are not. Empty when KT_STORE_SHM is
+  // off, which is the signal that only same-process gathers are possible.
+  std::vector<size_t> expert_host_offsets(int expert_id) const {
+    auto ptrs = expert_host_ptrs(expert_id);
+    std::vector<size_t> out;
+    void* base = this->store_shm_base();
+    if (ptrs.empty() || base == nullptr) return out;
+    const uintptr_t b = (uintptr_t)base;
+    out.reserve(ptrs.size());
+    for (uintptr_t p : ptrs) out.push_back((size_t)(p - b));
+    return out;
+  }
+
+  // Byte extents of the six regions above, identical for every expert in this
+  // partition. Needed to cudaHostRegister exactly the pages the gather reads.
+  std::vector<size_t> expert_host_bytes() const {
+    const int group_size = config_.quant_config.group_size;
+    const size_t elems = (size_t)config_.intermediate_size * config_.hidden_size;
+    const size_t w = elems / 2;
+    const size_t s = (elems / group_size) * sizeof(float);
+    return {w, s, w, s, w, s};
   }
 
   // Stream this CPU-TP partition's slice of one expert into the GPU cutlass W4A8
@@ -944,6 +1051,56 @@ class TP_MOE<AVX512_RAW_INT4_PACKED_MOE_TP<K>>
   void release_expert(int expert_id) {
     this->config.pool->dispense_backend()->do_numa_job(
         [&, this](int i) { this->tps[i]->release_expert(expert_id); });
+  }
+
+  // Boot-time export of the whole CPU store's addressing, so the streaming path
+  // can cudaHostRegister it once and then gather experts out of it in place at
+  // decode time. Shape: ptrs[tp_partition][expert] = the six regions listed on
+  // AVX512_RAW_INT4_PACKED_MOE_TP::expert_host_ptrs. A GPU-tier expert yields an
+  // empty inner vector — it is resident already and is never streamed.
+  // Origin: expert-streaming-hybrid (Stage C in-graph UVA gather).
+  std::vector<std::vector<std::vector<uintptr_t>>> expert_store_ptrs() const {
+    if (this->weights_loaded == false) throw std::runtime_error("Not Loaded");
+    std::vector<std::vector<std::vector<uintptr_t>>> out(this->tp_count);
+    for (int i = 0; i < this->tp_count; ++i) {
+      out[i].resize(this->config.expert_num);
+      for (int e = 0; e < this->config.expert_num; ++e) {
+        out[i][e] = this->tps[i]->expert_host_ptrs(e);
+      }
+    }
+    return out;
+  }
+
+  std::vector<size_t> expert_store_bytes() const {
+    if (this->weights_loaded == false) throw std::runtime_error("Not Loaded");
+    return this->tps[0]->expert_host_bytes();
+  }
+
+  // Everything another process needs to map this layer's store and address every
+  // expert in it: one (name, size, offsets[expert][6]) triple per TP partition.
+  // An empty name means KT_STORE_SHM was off for this run.
+  std::vector<std::string> expert_store_shm_names() const {
+    std::vector<std::string> out;
+    for (int i = 0; i < this->tp_count; ++i) out.push_back(this->tps[i]->store_shm_name());
+    return out;
+  }
+
+  std::vector<size_t> expert_store_shm_sizes() const {
+    std::vector<size_t> out;
+    for (int i = 0; i < this->tp_count; ++i) out.push_back(this->tps[i]->store_shm_size());
+    return out;
+  }
+
+  std::vector<std::vector<std::vector<size_t>>> expert_store_offsets() const {
+    if (this->weights_loaded == false) throw std::runtime_error("Not Loaded");
+    std::vector<std::vector<std::vector<size_t>>> out(this->tp_count);
+    for (int i = 0; i < this->tp_count; ++i) {
+      out[i].resize(this->config.expert_num);
+      for (int e = 0; e < this->config.expert_num; ++e) {
+        out[i][e] = this->tps[i]->expert_host_offsets(e);
+      }
+    }
+    return out;
   }
 
   void write_weight_scale_to_buffer(int gpu_tp_count, int expert_id, const std::vector<uintptr_t>& w13_weight_ptrs,

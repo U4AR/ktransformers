@@ -29,6 +29,7 @@
 #endif
 
 #include "./vendors/vendor.h"
+#include "cpu_expert_profile.h"
 #include "llama.cpp/ggml-impl.h"
 #include "task_queue.h"
 #include "worker_pool.h"
@@ -102,7 +103,9 @@ class CPUInfer {
 
   static void sync_(void* sync_args) {
     SyncArgs* args = (SyncArgs*)sync_args;
+    const auto start = KTCpuExpertProfile::enabled() ? KTCpuExpertProfile::now_ns() : 0;
     args->cpuinfer->task_queue_->sync(args->allow_n_pending);
+    if (start) KTCpuExpertProfile::add(KTCpuExpertProfile::sync_wait_ns, KTCpuExpertProfile::now_ns() - start);
   }
 
   void sync(size_t allow_n_pending = 0) {
